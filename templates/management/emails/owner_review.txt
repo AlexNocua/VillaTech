@@ -1,0 +1,6 @@
+Recibiste una nueva opinión en VillaTech.
+
+{{ review.product_title }} · {{ review.rating }}/5
+
+Revisa la respuesta en Gestión:
+{{ management_url }}

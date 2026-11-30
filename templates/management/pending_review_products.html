@@ -1,0 +1,29 @@
+<section class="panel">
+<h2>Productos entregados sin reseña</h2>
+<p class="muted">Los productos salen de esta lista cuando el cliente responde. Puedes preparar una invitación o volver a compartir una que ya exista.</p>
+{% for order, products in pending_groups %}
+<article class="panel">
+<h3><a href="{% url 'management:workflow_detail' order.pk %}">VT-{{ order.pk }} · {{ order.title }}</a></h3>
+<p class="muted">{{ order.customer|default:"Cliente sin registrar" }}</p>
+{% for item, invite in products %}
+<div class="action-row">
+<strong>{% if item %}{{ item.name }} · {{ item.quantity }} unidades{% else %}{{ order.title }}{% endif %}</strong>
+{% if invite %}
+<a class="button-link" href="{% url 'management:review_edit' invite.pk %}">{% if not invite.is_active %}Enlace revocado · gestionar{% elif invite.reference_image and invite.final_image %}Abrir y compartir formulario{% else %}Completar fotos{% endif %} →</a>
+{% else %}
+<form method="post" action="{% if item %}{% url 'management:prepare_item_review' order.pk item.pk %}{% else %}{% url 'management:prepare_review' order.pk %}{% endif %}">
+{% csrf_token %}<button class="primary">Cargar fotos y preparar reseña →</button>
+</form>
+{% endif %}
+</div>
+{% endfor %}
+</article>
+{% empty %}
+<p>No hay productos entregados pendientes de reseña.</p>
+{% endfor %}
+<div class="pagination">
+{% if page.has_previous %}<a href="?state=unreviewed&amp;page={{ page.previous_page_number }}">Anterior</a>{% endif %}
+{{ page.number }} / {{ page.paginator.num_pages }}
+{% if page.has_next %}<a href="?state=unreviewed&amp;page={{ page.next_page_number }}">Siguiente</a>{% endif %}
+</div>
+</section>

@@ -90,7 +90,7 @@ def dispatch_emails(pk=None):
                 continue
             if message.status not in ('pending','failed'):
                 continue
-            if message.status != 'sent' and (message.event_key.startswith(('digest:','owner-order:','issue:'))):
+            if message.status != 'sent' and (message.event_key.startswith(('digest:','owner-order:','owner-review:','issue:'))):
                 message.recipient = settings.CONTACT_NOTIFICATION_EMAIL
             if message.event_key.startswith('quote:'):
                 entry=locked_entry
@@ -191,6 +191,17 @@ def queue_owner_order(entry):
         'subject':f'VillaTech · Nuevo pedido confirmado #{entry.pk}',
         'text':render_to_string('management/emails/owner_order.txt',context),
         'html':render_to_string('management/emails/owner_order.html',context)})[0]
+
+
+
+def queue_owner_review(review):
+    context={'heading':'Recibiste una nueva opinión', 'review':review,
+        'management_url':settings.PUBLIC_SITE_URL.rstrip('/')+reverse('management:review_edit',args=[review.pk])}
+    return OperationalEmail.objects.get_or_create(event_key=f'owner-review:{review.pk}:submitted',defaults={
+        'entry_id':review.entry_id,'recipient':settings.CONTACT_NOTIFICATION_EMAIL,
+        'subject':'VillaTech · Tienes una nueva opinión',
+        'text':render_to_string('management/emails/owner_review.txt',context),
+        'html':render_to_string('management/emails/owner_review.html',context)})[0]
 
 
 def deliver_unpaid(entry,actor):

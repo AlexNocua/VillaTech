@@ -1,0 +1,6 @@
+{% extends 'emails/base.html' %}
+{% block content %}
+<p>Recibiste una nueva opinión en VillaTech.</p>
+<p><strong>{{ review.product_title }}</strong> · {{ review.rating }}/5</p>
+<p><a href="{{ management_url }}" style="display:inline-block;background:#285c35;color:white;padding:14px 24px;border-radius:10px;text-decoration:none">Revisar opinión en Gestión</a></p>
+{% endblock %}

@@ -5,6 +5,7 @@ from django import forms
 from django.conf import settings
 from django.core.files.base import ContentFile
 from django.db import transaction
+from django.db.models import Exists, OuterRef, Prefetch, Q
 from django.http import FileResponse,Http404
 from django.shortcuts import render,redirect,get_object_or_404
 from django.contrib import messages
@@ -14,7 +15,7 @@ from django.views.decorators.http import require_POST,require_http_methods
 from django.views.decorators.csrf import ensure_csrf_cookie
 from .views import staff_only
 from .models import Entry,QuoteItem,ProductReview,Payment,EntryActivity,DevelopmentProject
-from .workflow import complete_delivery
+from .workflow import complete_delivery, queue_owner_review, schedule_dispatch
 from apps.landing.models import Product
 
 class EntryPhotosForm(forms.ModelForm):
@@ -96,6 +97,34 @@ def settle_delivered(request,pk):
             messages.success(request,'Pago registrado: pedido entregado y cerrado como venta.')
     return redirect('management:workflow_detail',pk=pk)
 
+def unreviewed_products():
+    """An eligible order line is a product; single-product orders use the order itself."""
+    responses = ProductReview.objects.filter(submitted_at__isnull=False)
+    pending_items = QuoteItem.objects.alias(
+        answered=Exists(responses.filter(item_id=OuterRef('pk')))
+    ).filter(answered=False).order_by('pk')
+    return (Entry.objects.filter(Q(kind='sale') | Q(kind='order', status__in=['delivered', 'delivered_due']))
+            .exclude(status='cancelled')
+            .alias(has_items=Exists(QuoteItem.objects.filter(order_id=OuterRef('pk'))),
+                   has_pending_items=Exists(pending_items.filter(order_id=OuterRef('pk'))),
+                   answered=Exists(responses.filter(entry_id=OuterRef('pk'), subject_key='entry')))
+            .filter(Q(has_pending_items=True) | Q(has_items=False, answered=False))
+            .prefetch_related(Prefetch('items', queryset=pending_items, to_attr='pending_review_items'),
+                              Prefetch('reviews', queryset=ProductReview.objects.filter(submitted_at__isnull=True),
+                                       to_attr='pending_review_invites'))
+            .order_by('-created_at', '-pk'))
+
+
+def pending_review_groups(page):
+    for entry in page:
+        invites = {review.subject_key: review for review in entry.pending_review_invites}
+        if entry.pending_review_items:
+            products = [(item, invites.get(f'item:{item.pk}')) for item in entry.pending_review_items]
+        else:
+            products = [(None, invites.get('entry'))]
+        yield entry, products
+
+
 @staff_only
 def review_list(request):
     from django.core.paginator import Paginator
@@ -103,6 +132,10 @@ def review_list(request):
     review_type=request.GET.get('type','')
     if review_type in ('product','software'):entries=entries.filter(review_type=review_type)
     state=request.GET.get('state','')
+    if state=='unreviewed':
+        page=Paginator(unreviewed_products() if review_type!='software' else Entry.objects.none(), 15).get_page(request.GET.get('page'))
+        return render(request,'management/reviews.html',{'page':page,'state':state,'review_type':review_type,
+            'pending_groups':list(pending_review_groups(page))})
     if state=='pending':entries=entries.filter(submitted_at__isnull=True)
     elif state=='received':entries=entries.filter(submitted_at__isnull=False,is_published=False)
     elif state=='published':entries=entries.filter(is_published=True)
@@ -171,6 +204,7 @@ def customer_review(request,token):
                 for field in ('full_name','rating','comment','consent'):setattr(review,field,form.cleaned_data[field])
                 review.submitted_at=timezone.now();review.is_published=False
                 review.save(update_fields=['full_name','rating','comment','consent','submitted_at','is_published'])
+                schedule_dispatch(queue_owner_review(review))
         return redirect('management:customer_review',token=token)
     response=render(request,'management/customer_review.html',{'review':review,'form':form},status=400 if request.method=='POST' and not review.submitted_at and form.errors else 200)
     response['Referrer-Policy']='same-origin';response['Cache-Control']='private, no-store'

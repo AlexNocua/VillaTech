@@ -1,0 +1,211 @@
+diff --git a/backend/apps/management/reviews.py b/backend/apps/management/reviews.py
+index aab738e..89c0485 100644
+--- a/backend/apps/management/reviews.py
++++ b/backend/apps/management/reviews.py
+@@ -5,6 +5,7 @@ from django import forms
+ from django.conf import settings
+ from django.core.files.base import ContentFile
+ from django.db import transaction
++from django.db.models import Exists, OuterRef, Prefetch, Q
+ from django.http import FileResponse,Http404
+ from django.shortcuts import render,redirect,get_object_or_404
+ from django.contrib import messages
+@@ -14,7 +15,7 @@ from django.views.decorators.http import require_POST,require_http_methods
+ from django.views.decorators.csrf import ensure_csrf_cookie
+ from .views import staff_only
+ from .models import Entry,QuoteItem,ProductReview,Payment,EntryActivity,DevelopmentProject
+-from .workflow import complete_delivery
++from .workflow import complete_delivery, queue_owner_review, schedule_dispatch
+ from apps.landing.models import Product
+ 
+ class EntryPhotosForm(forms.ModelForm):
+@@ -96,6 +97,34 @@ def settle_delivered(request,pk):
+             messages.success(request,'Pago registrado: pedido entregado y cerrado como venta.')
+     return redirect('management:workflow_detail',pk=pk)
+ 
++def unreviewed_products():
++    """An eligible order line is a product; single-product orders use the order itself."""
++    responses = ProductReview.objects.filter(submitted_at__isnull=False)
++    pending_items = QuoteItem.objects.alias(
++        answered=Exists(responses.filter(item_id=OuterRef('pk')))
++    ).filter(answered=False).order_by('pk')
++    return (Entry.objects.filter(Q(kind='sale') | Q(kind='order', status__in=['delivered', 'delivered_due']))
++            .exclude(status='cancelled')
++            .alias(has_items=Exists(QuoteItem.objects.filter(order_id=OuterRef('pk'))),
++                   has_pending_items=Exists(pending_items.filter(order_id=OuterRef('pk'))),
++                   answered=Exists(responses.filter(entry_id=OuterRef('pk'), subject_key='entry')))
++            .filter(Q(has_pending_items=True) | Q(has_items=False, answered=False))
++            .prefetch_related(Prefetch('items', queryset=pending_items, to_attr='pending_review_items'),
++                              Prefetch('reviews', queryset=ProductReview.objects.filter(submitted_at__isnull=True),
++                                       to_attr='pending_review_invites'))
++            .order_by('-created_at', '-pk'))
++
++
++def pending_review_groups(page):
++    for entry in page:
++        invites = {review.subject_key: review for review in entry.pending_review_invites}
++        if entry.pending_review_items:
++            products = [(item, invites.get(f'item:{item.pk}')) for item in entry.pending_review_items]
++        else:
++            products = [(None, invites.get('entry'))]
++        yield entry, products
++
++
+ @staff_only
+ def review_list(request):
+     from django.core.paginator import Paginator
+@@ -103,6 +132,10 @@ def review_list(request):
+     review_type=request.GET.get('type','')
+     if review_type in ('product','software'):entries=entries.filter(review_type=review_type)
+     state=request.GET.get('state','')
++    if state=='unreviewed':
++        page=Paginator(unreviewed_products() if review_type!='software' else Entry.objects.none(), 15).get_page(request.GET.get('page'))
++        return render(request,'management/reviews.html',{'page':page,'state':state,'review_type':review_type,
++            'pending_groups':list(pending_review_groups(page))})
+     if state=='pending':entries=entries.filter(submitted_at__isnull=True)
+     elif state=='received':entries=entries.filter(submitted_at__isnull=False,is_published=False)
+     elif state=='published':entries=entries.filter(is_published=True)
+@@ -175,6 +208,7 @@ def customer_review(request,token):
+                 for field in ('full_name','rating','comment','consent'):setattr(review,field,form.cleaned_data[field])
+                 review.submitted_at=timezone.now();review.is_published=False
+                 review.save(update_fields=['full_name','rating','comment','consent','submitted_at','is_published'])
++                schedule_dispatch(queue_owner_review(review))
+         return redirect('management:customer_review',token=token)
+     response=render(request,'management/customer_review.html',{'review':review,'form':form},status=400 if request.method=='POST' and not review.submitted_at and form.errors else 200)
+     response['Referrer-Policy']='same-origin';response['Cache-Control']='private, no-store'
+diff --git a/backend/apps/management/test_delivery_reviews.py b/backend/apps/management/test_delivery_reviews.py
+index 400ac75..fc1d038 100644
+--- a/backend/apps/management/test_delivery_reviews.py
++++ b/backend/apps/management/test_delivery_reviews.py
+@@ -48,6 +48,34 @@ class DeliveryReviewTests(TestCase):
+         review.final_image='';review.save(update_fields=['final_image'])
+         self.assertNotContains(self.client.get(url),'Enviar formulario por WhatsApp')
+ 
++    @override_settings(CONTACT_NOTIFICATION_EMAIL='alerts@example.com')
++    def test_pending_products_are_independent_order_lines(self):
++        self.deliver_due()
++        item=QuoteItem.objects.create(order=self.entry,name='Pieza con reseña',quantity=1)
++        QuoteItem.objects.create(order=self.entry,name='Pieza aún pendiente',quantity=2)
++        review=self.invitation(item)
++        with self.captureOnCommitCallbacks(execute=True):
++            self.assertEqual(self.submit(review).status_code,302)
++        self.assertEqual(self.submit(review).status_code,200)
++        page=self.client.get(reverse('management:reviews'),{'state':'unreviewed'})
++        self.assertContains(page,'Pieza aún pendiente')
++        self.assertNotContains(page,'Pieza con reseña')
++        alert=OperationalEmail.objects.get(event_key=f'owner-review:{review.pk}:submitted')
++        self.assertEqual(alert.status,'sent')
++        self.assertIn(reverse('management:review_edit',args=[review.pk]),alert.text)
++
++    def test_pending_single_product_stays_until_response(self):
++        url=reverse('management:reviews')+'?state=unreviewed'
++        self.assertNotContains(self.client.get(url), self.entry.title)
++        self.deliver_due()
++        self.assertContains(self.client.get(url), self.entry.title)
++        review=self.invitation()
++        self.assertContains(self.client.get(url),'Abrir y compartir formulario')
++        self.submit(review)
++        self.assertNotContains(self.client.get(url),self.entry.title)
++        self.client.logout()
++        self.assertEqual(self.client.get(url).status_code,302)
++
+     def test_unpaid_delivery_keeps_paid_and_outstanding_and_ledger(self):
+         self.deliver_due();self.assertEqual((self.entry.kind,self.entry.status,self.entry.paid_amount,self.entry.outstanding,self.entry.delivery_settled_amount),('order','delivered_due',D('50'),D('250'),0))
+         self.assertFalse(Payment.objects.exists())
+diff --git a/backend/apps/management/workflow.py b/backend/apps/management/workflow.py
+index dcc8512..405c568 100644
+--- a/backend/apps/management/workflow.py
++++ b/backend/apps/management/workflow.py
+@@ -90,7 +90,7 @@ def dispatch_emails(pk=None):
+                 continue
+             if message.status not in ('pending','failed'):
+                 continue
+-            if message.status != 'sent' and (message.event_key.startswith(('digest:','owner-order:','issue:'))):
++            if message.status != 'sent' and (message.event_key.startswith(('digest:','owner-order:','owner-review:','issue:'))):
+                 message.recipient = settings.CONTACT_NOTIFICATION_EMAIL
+             if message.event_key.startswith('quote:'):
+                 entry=locked_entry
+@@ -193,6 +193,17 @@ def queue_owner_order(entry):
+         'html':render_to_string('management/emails/owner_order.html',context)})[0]
+ 
+ 
++
++def queue_owner_review(review):
++    context={'heading':'Recibiste una nueva opinión', 'review':review,
++        'management_url':settings.PUBLIC_SITE_URL.rstrip('/')+reverse('management:review_edit',args=[review.pk])}
++    return OperationalEmail.objects.get_or_create(event_key=f'owner-review:{review.pk}:submitted',defaults={
++        'entry_id':review.entry_id,'recipient':settings.CONTACT_NOTIFICATION_EMAIL,
++        'subject':'VillaTech · Tienes una nueva opinión',
++        'text':render_to_string('management/emails/owner_review.txt',context),
++        'html':render_to_string('management/emails/owner_review.html',context)})[0]
++
++
+ def deliver_unpaid(entry,actor):
+     """Physical delivery only; existing receipts remain unchanged."""
+     from django.core.exceptions import ValidationError
+diff --git a/templates/management/emails/owner_review.html b/templates/management/emails/owner_review.html
+new file mode 100644
+index 0000000..ce9aeb3
+--- /dev/null
++++ b/templates/management/emails/owner_review.html
+@@ -0,0 +1,6 @@
++{% extends 'emails/base.html' %}
++{% block content %}
++<p>Recibiste una nueva opinión en VillaTech.</p>
++<p><strong>{{ review.product_title }}</strong> · {{ review.rating }}/5</p>
++<p><a href="{{ management_url }}" style="display:inline-block;background:#285c35;color:white;padding:14px 24px;border-radius:10px;text-decoration:none">Revisar opinión en Gestión</a></p>
++{% endblock %}
+diff --git a/templates/management/emails/owner_review.txt b/templates/management/emails/owner_review.txt
+new file mode 100644
+index 0000000..7e85f50
+--- /dev/null
++++ b/templates/management/emails/owner_review.txt
+@@ -0,0 +1,6 @@
++Recibiste una nueva opinión en VillaTech.
++
++{{ review.product_title }} · {{ review.rating }}/5
++
++Revisa la respuesta en Gestión:
++{{ management_url }}
+diff --git a/templates/management/pending_review_products.html b/templates/management/pending_review_products.html
+new file mode 100644
+index 0000000..8e32a2f
+--- /dev/null
++++ b/templates/management/pending_review_products.html
+@@ -0,0 +1,29 @@
++<section class="panel">
++<h2>Productos entregados sin reseña</h2>
++<p class="muted">Los productos salen de esta lista cuando el cliente responde. Puedes preparar una invitación o volver a compartir una que ya exista.</p>
++{% for order, products in pending_groups %}
++<article class="panel">
++<h3><a href="{% url 'management:workflow_detail' order.pk %}">VT-{{ order.pk }} · {{ order.title }}</a></h3>
++<p class="muted">{{ order.customer|default:"Cliente sin registrar" }}</p>
++{% for item, invite in products %}
++<div class="action-row">
++<strong>{% if item %}{{ item.name }} · {{ item.quantity }} unidades{% else %}{{ order.title }}{% endif %}</strong>
++{% if invite %}
++<a class="button-link" href="{% url 'management:review_edit' invite.pk %}">{% if not invite.is_active %}Enlace revocado · gestionar{% elif invite.reference_image and invite.final_image %}Abrir y compartir formulario{% else %}Completar fotos{% endif %} →</a>
++{% else %}
++<form method="post" action="{% if item %}{% url 'management:prepare_item_review' order.pk item.pk %}{% else %}{% url 'management:prepare_review' order.pk %}{% endif %}">
++{% csrf_token %}<button class="primary">Cargar fotos y preparar reseña →</button>
++</form>
++{% endif %}
++</div>
++{% endfor %}
++</article>
++{% empty %}
++<p>No hay productos entregados pendientes de reseña.</p>
++{% endfor %}
++<div class="pagination">
++{% if page.has_previous %}<a href="?state=unreviewed&amp;page={{ page.previous_page_number }}">Anterior</a>{% endif %}
++{{ page.number }} / {{ page.paginator.num_pages }}
++{% if page.has_next %}<a href="?state=unreviewed&amp;page={{ page.next_page_number }}">Siguiente</a>{% endif %}
++</div>
++</section>
+diff --git a/templates/management/reviews.html b/templates/management/reviews.html
+index 16b5375..106f0a3 100644
+--- a/templates/management/reviews.html
++++ b/templates/management/reviews.html
+@@ -1 +1 @@
+-{% extends 'management/base.html' %}{% block content %}<header class="page-heading"><div><p class="eyebrow">EXPERIENCIAS REALES</p><h1>Opiniones de clientes</h1><p class="muted">Genera la invitación desde un pedido entregado. Productos, aplicaciones, sitios web y desarrollos pueden recibir su propia calificación.</p></div><a class="button-link" href="{% url 'management:workflow' %}">Ver pedidos</a></header><section class="panel"><form method="get" class="request-filters"><label>Tipo<select name="type"><option value="">Productos y desarrollos</option><option value="product" {% if review_type == 'product' %}selected{% endif %}>Impresión 3D / producto</option><option value="software" {% if review_type == 'software' %}selected{% endif %}>Software / desarrollo</option></select></label><label>Estado<select name="state"><option value="">Todas</option><option value="pending" {% if state == 'pending' %}selected{% endif %}>Esperando respuesta</option><option value="received" {% if state == 'received' %}selected{% endif %}>Respondidas por publicar</option><option value="published" {% if state == 'published' %}selected{% endif %}>Publicadas</option></select></label><button>Filtrar</button></form><div class="table-scroll"><table><thead><tr><th>Producto / pedido</th><th>Cliente</th><th>Calificación</th><th>Fecha de opinión</th><th>Estado</th><th>Acción</th></tr></thead><tbody>{% for review in page %}<tr><td>{{ review.product_title }}<small>{{ review.origin_label }} · {{ review.get_review_type_display }}</small></td><td>{{ review.full_name|default:review.customer_name }}</td><td>{% if review.rating %}{{ review.rating }} / 5{% else %}Pendiente{% endif %}</td><td>{{ review.submitted_at|date:'d/m/Y H:i'|default:'Sin respuesta' }}</td><td>{% if review.is_published %}Publicada{% elif review.submitted_at %}Por publicar{% elif not review.is_active %}Enlace revocado{% else %}Esperando respuesta{% endif %}</td><td><a href="{% url 'management:review_edit' review.pk %}">Gestionar opinión →</a></td></tr>{% empty %}<tr><td colspan="6">Aún no hay invitaciones. Abre un pedido entregado, carga sus imágenes y genera el enlace.</td></tr>{% endfor %}</tbody></table></div><div class="pagination">{% if page.has_previous %}<a href="?state={{ state }}&type={{ review_type }}&page={{ page.previous_page_number }}">Anterior</a>{% endif %} {{ page.number }} / {{ page.paginator.num_pages }} {% if page.has_next %}<a href="?state={{ state }}&type={{ review_type }}&page={{ page.next_page_number }}">Siguiente</a>{% endif %}</div></section>{% endblock %}
++{% extends 'management/base.html' %}{% block content %}<header class="page-heading"><div><p class="eyebrow">EXPERIENCIAS REALES</p><h1>Opiniones de clientes</h1><p class="muted">Genera la invitación desde un pedido entregado. Productos, aplicaciones, sitios web y desarrollos pueden recibir su propia calificación.</p></div><a class="button-link" href="{% url 'management:workflow' %}">Ver pedidos</a></header><nav class="action-row" aria-label="Vistas de opiniones"><a class="button-link" href="{% url 'management:reviews' %}?state=unreviewed" {% if state == 'unreviewed' %}aria-current="page"{% endif %}>Productos sin reseña →</a><a class="button-link" href="{% url 'management:reviews' %}" {% if not state %}aria-current="page"{% endif %}>Invitaciones y opiniones</a></nav>{% if state == 'unreviewed' %}{% include 'management/pending_review_products.html' %}{% else %}<section class="panel"><form method="get" class="request-filters"><label>Tipo<select name="type"><option value="">Productos y desarrollos</option><option value="product" {% if review_type == 'product' %}selected{% endif %}>Impresión 3D / producto</option><option value="software" {% if review_type == 'software' %}selected{% endif %}>Software / desarrollo</option></select></label><label>Estado<select name="state"><option value="">Todas</option><option value="pending" {% if state == 'pending' %}selected{% endif %}>Esperando respuesta</option><option value="received" {% if state == 'received' %}selected{% endif %}>Respondidas por publicar</option><option value="published" {% if state == 'published' %}selected{% endif %}>Publicadas</option></select></label><button>Filtrar</button></form><div class="table-scroll"><table><thead><tr><th>Producto / pedido</th><th>Cliente</th><th>Calificación</th><th>Fecha de opinión</th><th>Estado</th><th>Acción</th></tr></thead><tbody>{% for review in page %}<tr><td>{{ review.product_title }}<small>{{ review.origin_label }} · {{ review.get_review_type_display }}</small></td><td>{{ review.full_name|default:review.customer_name }}</td><td>{% if review.rating %}{{ review.rating }} / 5{% else %}Pendiente{% endif %}</td><td>{{ review.submitted_at|date:'d/m/Y H:i'|default:'Sin respuesta' }}</td><td>{% if review.is_published %}Publicada{% elif review.submitted_at %}Por publicar{% elif not review.is_active %}Enlace revocado{% else %}Esperando respuesta{% endif %}</td><td><a href="{% url 'management:review_edit' review.pk %}">Gestionar opinión →</a></td></tr>{% empty %}<tr><td colspan="6">Aún no hay invitaciones. Abre un pedido entregado, carga sus imágenes y genera el enlace.</td></tr>{% endfor %}</tbody></table></div><div class="pagination">{% if page.has_previous %}<a href="?state={{ state }}&type={{ review_type }}&page={{ page.previous_page_number }}">Anterior</a>{% endif %} {{ page.number }} / {{ page.paginator.num_pages }} {% if page.has_next %}<a href="?state={{ state }}&type={{ review_type }}&page={{ page.next_page_number }}">Siguiente</a>{% endif %}</div></section>{% endif %}{% endblock %}
