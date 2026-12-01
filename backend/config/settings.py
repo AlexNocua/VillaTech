@@ -101,6 +101,13 @@ if not SECRET_KEY:
     raise RuntimeError('Configura DJ_KEY_SECRET para producción.')
 DEBUG = not IS_PRODUCTION
 ALLOWED_HOSTS = [h.strip() for h in os.environ.get('DJ_ALLOWED_HOSTS', '' if IS_PRODUCTION else 'localhost,127.0.0.1,testserver').split(',') if h.strip()]
+if not IS_PRODUCTION:
+    # Hosts de la red local autorizados exclusivamente para pruebas desde otro dispositivo.
+    # Mantenerlos explícitos evita habilitar todos los equipos de una red compartida.
+    for host in os.environ.get('LOCAL_DEV_HOSTS', '').split(','):
+        host = host.strip()
+        if host and host not in ALLOWED_HOSTS:
+            ALLOWED_HOSTS.append(host)
 if IS_RAILWAY and os.environ.get('RAILWAY_PUBLIC_DOMAIN'):
     ALLOWED_HOSTS.append(os.environ['RAILWAY_PUBLIC_DOMAIN'])
 DATABASES = {'default': {'ENGINE':'django.db.backends.sqlite3','NAME':BASE_DIR.parent / 'db.sqlite3'}}

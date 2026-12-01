@@ -7,16 +7,19 @@ from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import models
 from PIL import Image, ImageOps
-from pillow_heif import register_heif_opener
-
-register_heif_opener(decode_threads=1, thumbnails=False, depth_images=False, aux_images=False)
+try:
+    from pillow_heif import register_heif_opener
+except ImportError:
+    HEIF_AVAILABLE = False
+else:
+    HEIF_AVAILABLE = True
+    register_heif_opener(decode_threads=1, thumbnails=False, depth_images=False, aux_images=False)
 
 PHOTO_EXTENSIONS = frozenset({
-    '.jpg', '.jpeg', '.png', '.webp', '.heic', '.heif', '.avif',
-    '.gif', '.bmp', '.tif', '.tiff',
-})
+    '.jpg', '.jpeg', '.png', '.webp', '.avif', '.gif', '.bmp', '.tif', '.tiff',
+} | ({'.heic', '.heif'} if HEIF_AVAILABLE else set()))
 PHOTO_ACCEPT = 'image/*,' + ','.join(sorted(PHOTO_EXTENSIONS))
-PHOTO_FORMATS = ('JPEG', 'PNG', 'WEBP', 'HEIF', 'AVIF', 'GIF', 'BMP', 'TIFF')
+PHOTO_FORMATS = ('JPEG', 'PNG', 'WEBP', 'AVIF', 'GIF', 'BMP', 'TIFF') + (('HEIF',) if HEIF_AVAILABLE else ())
 MAX_PHOTO_BYTES = 25 * 1024 * 1024
 MAX_PHOTO_PIXELS = 55_000_000
 MAX_STORED_BYTES = 5 * 1024 * 1024

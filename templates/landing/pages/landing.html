@@ -19,6 +19,7 @@
   <link rel="stylesheet" href="{% static 'landing/css/components/showcase.css' %}" />
   <link rel="stylesheet" href="{% static 'landing/css/components/catalog.css' %}?v=21" />
   <link rel="stylesheet" href="{% static 'landing/css/components/faq.css' %}" />
+  <link rel="stylesheet" href="{% static 'landing/css/components/location.css' %}?v=5" />
   <link rel="stylesheet" href="{% static 'landing/css/components/contact.css' %}" />
   <link rel="stylesheet" href="{% static 'landing/css/components/scroll-story.css' %}?v=5" />
 {% endblock %}
@@ -34,6 +35,7 @@
   {% include 'landing/components/catalog.html' %}
   {% include 'landing/components/reviews.html' %}
   {% include 'landing/components/faq.html' %}
+  {% include 'landing/components/location.html' %}
   {% include 'landing/components/finale.html' %}
   {% include 'landing/components/contact.html' %}
 {% endblock %}
@@ -42,4 +44,6 @@
   {% if customer_reviews %}<script src="{% static 'landing/js/review-list.js' %}?v=19" defer></script><script type="module" src="{% static 'landing/js/reviews.js' %}?v=19"></script>{% endif %}
   <script src="{% static 'landing/js/catalog.js' %}?v=21" defer></script>
   <script src="{% static 'landing/js/file-uploader.js' %}?v=12" defer></script>
+  <script type="module" src="{% static 'landing/js/location-motion.js' %}?v=2"></script>
+  <script type="module" src="{% static 'landing/js/location-3d.js' %}?v=1"></script>
 {% endblock %}
